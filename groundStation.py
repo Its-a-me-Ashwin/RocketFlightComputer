@@ -1,10 +1,11 @@
 """
-Rocket telemetry ground station — FC panel (LoRa bridge: TDD two-way link,
-settings read/apply/save), live altitude/velocity plots, and a live OSM map
-of the rocket position (tiles fetched on a background thread, cached in RAM).
-Uses PySide6 (Qt) for the GUI. Install with:  pip install PySide6 pyserial
+Rocket telemetry ground station. USB receives LoRa telemetry. Bluetooth LE
+connects directly to the FC's HM-10 for commands and settings (FFE0/FFE1).
+Python 3.11+; install with: python -m pip install PySide6 pyserial bleak
 """
 
+import asyncio
+import secrets
 import sys
 import os
 import csv
@@ -17,6 +18,11 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from bleak import BleakClient, BleakScanner
+except ImportError:
+    BleakClient = BleakScanner = None  # LoRa HUD also works without BLE installed
 
 import serial
 import serial.tools.list_ports
@@ -34,6 +40,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QFrame,
     QGroupBox,
+    QScrollArea,
 )
 from PySide6.QtCore import QTimer, Qt, QRectF, QPointF
 from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QColor, QPixmap, QPolygonF
@@ -43,12 +50,12 @@ DEFAULT_BAUD = 57600
 DEBUG_PRINT = True
 
 # Packet format: extended with attitude (roll/pitch/yaw centidegrees)
-PACKET_FMT_OLD = "<2sIihiiBB"   # 22 bytes, no attitude
-PACKET_FMT = "<2sIihiiBhhhB"    # 28 bytes, with roll_centi, pitch_centi, yaw_centi
-PACKET_SIZE_OLD = struct.calcsize(PACKET_FMT_OLD)
-PACKET_SIZE = struct.calcsize(PACKET_FMT)  # use max for buffer
+PACKET_FMT = "<2sIihiiBhhhB"
+PACKET_SIZE = struct.calcsize(PACKET_FMT)  # the bridge emits fixed 28-byte records
+BLE_SERVICE = "0000ffe0-0000-1000-8000-00805f9b34fb"
+BLE_UART = "0000ffe1-0000-1000-8000-00805f9b34fb"
 STATE_NAMES = [
-    "READY", "CALIBRATING", "INIT", "ARMED", "BOOST", "APOGEE",
+    "READY", "CALIBRATING", "INIT", "ARMED", "BOOST", "COAST", "APOGEE",
     "DEPLOY_DROGUE", "DROGUE_DESCENT", "DEPLOY_MAIN", "MAIN_DESCENT", "FINISHED"
 ]
 
@@ -75,11 +82,8 @@ SETTINGS_KEYS = [
     ("ground_alt_near_m", "f32", "Ground alt near (m)"),
     ("ground_alt_hold_ms", "u32", "Ground alt hold (ms)"),
     ("pyro_pulse_ms", "u32", "Pyro pulse (ms)"),
+    ("drogue_overspeed_mps", "f32", "Drogue overspeed (m/s)"),
 ]
-
-# States in which the FC accepts SET (two-way TDD link, settings unlocked)
-SETTINGS_STATES = (0, 2)  # READY, INIT
-
 
 # CSV logging
 DATA_DIR = Path("data")
@@ -436,8 +440,195 @@ def get_serial_ports():
     return sorted(result, key=lambda x: x[0])
 
 
+class BluetoothControl:
+    """HM-10 UART client. All GATT operations and notifications share one loop."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.client = None
+        self.characteristic = None
+        self.connected = False
+        self.fc_state = None
+        self.pending_tag = None
+        self.lines = None
+        self.buffer = bytearray()
+
+    def submit(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+
+    async def scan(self):
+        if BleakScanner is None:
+            raise RuntimeError("Install Bluetooth support with: python -m pip install bleak")
+        return sorted(await BleakScanner.discover(timeout=5.0),
+                      key=lambda dev: (dev.name or "", dev.address))
+
+    def _lost(self, client):
+        if client is not self.client:
+            return
+        self.client = None
+        self.connected = False
+        self.fc_state = None
+        self.buffer.clear()
+        if self.lines is not None:
+            self.lines.put_nowait(None)
+
+    def _set_state(self, line):
+        if line.startswith("STATE "):
+            value = line[6:]
+            if value.isdecimal() and int(value) < len(STATE_NAMES):
+                self.fc_state = int(value)
+                return True
+        return False
+
+    def _notify(self, client, data):
+        if client is not self.client:
+            return
+        self.buffer.extend(data)
+        while b"\n" in self.buffer:
+            raw, _, rest = self.buffer.partition(b"\n")
+            self.buffer = bytearray(rest)
+            line = raw.rstrip(b"\r").decode("ascii", errors="replace")
+            if self._set_state(line):
+                continue
+            tag, _, payload = line.partition(" ")
+            if self.lines is not None and tag == self.pending_tag:
+                # Apply state in wire order, even if an unsolicited transition
+                # arrives in the same notification as this STATUS reply.
+                self._set_state(payload)
+                self.lines.put_nowait(payload)
+        if len(self.buffer) > 2048:
+            self.buffer.clear()
+
+    async def open(self, device):
+        client = BleakClient(device, disconnected_callback=self._lost, timeout=12)
+        self.client = client
+        self.buffer.clear()
+        try:
+            await client.connect()
+            service = client.services.get_service(BLE_SERVICE)
+            char = service.get_characteristic(BLE_UART) if service else None
+            if char is None or "notify" not in char.properties or not (
+                    {"write", "write-without-response"} & set(char.properties)):
+                raise RuntimeError("Selected device has no writable, notifying HM-10 UART (FFE0/FFE1)")
+            self.characteristic = char
+            await client.start_notify(char, lambda _, data: self._notify(client, data))
+            await self.request("STATUS")  # round trip through the module UART to this firmware
+            if self.client is not client or not client.is_connected:
+                raise ConnectionError("Bluetooth disconnected during handshake")
+            self.connected = True
+        except BaseException:
+            await self.disconnect()
+            raise
+
+    async def disconnect(self):
+        client = self.client
+        if client is not None:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            finally:
+                self._lost(client)
+
+    async def request(self, command):
+        client = self.client
+        if client is None or not client.is_connected:
+            raise ConnectionError("Bluetooth disconnected")
+        if self.lines is not None:
+            raise RuntimeError("Another Bluetooth command is pending")
+        tag = "@" + secrets.token_hex(4)
+        self.pending_tag = tag
+        self.lines = asyncio.Queue()
+        config = {}
+        # Cancel a partial UART line left by a dropped link. The FC echoes the
+        # tag, so a delayed ACK from another request cannot confirm this one.
+        wire = ("\x18" + tag + " " + command + "\n").encode("ascii")
+        expected = "ACK " + (" ".join(command.split()[:2]) if command.startswith("SET ") else command)
+        try:
+            async with asyncio.timeout(6):
+                with_response = "write" in self.characteristic.properties
+                for offset in range(0, len(wire), 20):
+                    if offset and not with_response:
+                        await asyncio.sleep(0.025)  # let the 9600-baud UART drain a chunk
+                    await client.write_gatt_char(self.characteristic, wire[offset:offset + 20],
+                                                 response=with_response)
+                while True:
+                    line = await self.lines.get()
+                    if line is None:
+                        raise ConnectionError("Bluetooth disconnected before FC reply")
+                    if line.startswith("NACK "):
+                        raise ValueError(line)
+                    if (command == "STATUS" and line.startswith("STATE ") and
+                            line[6:].isdecimal() and int(line[6:]) < len(STATE_NAMES)):
+                        return self.fc_state
+                    if command == "CFG?":
+                        if line == "CFG END":
+                            if set(config) != {key for key, _, _ in SETTINGS_KEYS}:
+                                raise ValueError("Incomplete FC settings; read again")
+                            return config
+                        parts = line.split(" ", 2)
+                        if len(parts) == 3 and parts[0] == "CFG":
+                            config[parts[1]] = parts[2]
+                    elif line == expected or (command == "PING" and line == "PONG"):
+                        return line
+        except TimeoutError as error:
+            raise TimeoutError(f"No FC reply to {command.split()[0]}; outcome unconfirmed") from error
+        finally:
+            self.pending_tag = None
+            self.lines = None
+
+    async def flight_command(self, command):
+        try:
+            reply = await self.request(command)
+        except (ValueError, TimeoutError) as error:
+            # Refresh pad state after a rejection or lost ACK. Never resend ARM.
+            if self.client is not None:
+                try:
+                    await self.request("STATUS")
+                except Exception:
+                    pass
+            raise error
+        try:
+            await self.request("STATUS")
+        except Exception:
+            self.fc_state = None
+            return reply + " (FC acknowledged; read settings to refresh state)"
+        return reply
+
+    async def read_settings(self):
+        await self.request("STATUS")
+        return await self.request("CFG?")
+
+    async def apply(self, changes):
+        for key, value in changes:
+            try:
+                await self.request(f"SET {key} {value}")
+            except Exception as error:
+                raise RuntimeError(f"Stopped at {key}: {error}. Read back settings before saving.") from error
+        return await self.request("CFG?")
+
+    def close(self):
+        async def shutdown():
+            tasks = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await self.disconnect()
+
+        try:
+            self.submit(shutdown()).result(timeout=4)
+        except Exception:
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=1)
+        if not self.thread.is_alive():
+            self.loop.close()
+
+
 class TelemetryPanel(QFrame):
-    """One telemetry source (FC1 or FC2): port selection, connect, HUD, ARM."""
+    """LoRa telemetry HUD with an independent Bluetooth control connection."""
 
     def __init__(self, title: str, baud_default: int = DEFAULT_BAUD, parent=None):
         super().__init__(parent)
@@ -467,18 +658,15 @@ class TelemetryPanel(QFrame):
         self.ser = None
         self._stop = threading.Event()
         self._thread = None
+        self._telemetry_closed = queue.SimpleQueue()
 
-        # ACK/NACK tracking for sent commands (filled by reader thread)
-        self._ack_lock = threading.Lock()
-        self._ack_lines = []
-        self._ack_event = threading.Event()
-        self._cmd_busy = False
-
-        # FC settings (CFG lines from FC)
-        self._cfg_lock = threading.Lock()
-        self._cfg_values = {}      # key -> str(value) as last read from FC
-        self._cfg_dirty = False    # reader thread signals update_ui to refresh fields
-        self._cfg_fields = {}      # key -> QLineEdit
+        self.ble = BluetoothControl()
+        self._ble_future = None
+        self._ble_action = ""
+        self._ble_was_connected = False
+        self._ble_message = "Bluetooth disconnected"
+        self._cfg_values = {}
+        self._cfg_fields = {}
 
         # Async port refresh / connect (comports() and port open can block on Windows)
         self._ports_lock = threading.Lock()
@@ -492,7 +680,7 @@ class TelemetryPanel(QFrame):
 
         # COM port on its own line
         port_row = QHBoxLayout()
-        port_row.addWidget(QLabel("COM Port:"))
+        port_row.addWidget(QLabel("LoRa bridge USB port"))
         self.port_combo = QComboBox()
         self.port_combo.setMinimumWidth(280)
         self.port_combo.setEditable(False)
@@ -523,21 +711,47 @@ class TelemetryPanel(QFrame):
         self.disconnect_btn.clicked.connect(self.disconnect)
         self.disconnect_btn.setEnabled(False)
         btn_row.addWidget(self.disconnect_btn)
+        layout.addLayout(btn_row)
+
+        ble_row = QHBoxLayout()
+        ble_row.addWidget(QLabel("Bluetooth control"))
+        self.ble_combo = QComboBox()
+        self.ble_combo.setMinimumWidth(220)
+        ble_row.addWidget(self.ble_combo)
+        self.scan_btn = QPushButton("Scan BLE")
+        self.scan_btn.clicked.connect(lambda: self._ble_job("Scan", self.ble.scan()))
+        ble_row.addWidget(self.scan_btn)
+        self.ble_connect_btn = QPushButton("Connect BLE")
+        self.ble_connect_btn.clicked.connect(self._connect_ble)
+        ble_row.addWidget(self.ble_connect_btn)
+        self.ble_disconnect_btn = QPushButton("Disconnect BLE")
+        self.ble_disconnect_btn.clicked.connect(lambda: self._ble_job("Disconnect", self.ble.disconnect()))
+        ble_row.addWidget(self.ble_disconnect_btn)
+        layout.addLayout(ble_row)
+        self.ble_status = QLabel("Bluetooth disconnected")
+        self.ble_status.setWordWrap(True)
+        layout.addWidget(self.ble_status)
+        btn_row = QHBoxLayout()
         self.start_btn = QPushButton("START")
-        self.start_btn.clicked.connect(self.send_start_command)
+        self.start_btn.clicked.connect(lambda: self._ble_job("START", self.ble.flight_command("START")))
         self.start_btn.setEnabled(False)
-        self.start_btn.setToolTip("Send START: begin sensor init + 10 s calibration (from READY)")
+        self.start_btn.setToolTip("Send START: begin 5 s sensor calibration (READY only)")
         btn_row.addWidget(self.start_btn)
         self.rearm_btn = QPushButton("ARM")
-        self.rearm_btn.clicked.connect(self.send_rearm_command)
+        self.rearm_btn.clicked.connect(lambda: self._ble_job("ARM", self.ble.flight_command("ARM")))
         self.rearm_btn.setEnabled(False)
-        self.rearm_btn.setToolTip("Send ARM: INIT → ARMED (explicit command only, no auto-arm). Also re-arms after idle timeout returns FC to INIT")
+        self.rearm_btn.setToolTip("Send ARM: INIT → ARMED (explicit command only, no auto-arm). Also re-arms after 5 min idle timeout returns FC to INIT")
         btn_row.addWidget(self.rearm_btn)
         self.disarm_btn = QPushButton("DISARM")
-        self.disarm_btn.clicked.connect(self.send_disarm_command)
+        self.disarm_btn.clicked.connect(lambda: self._ble_job("DISARM", self.ble.flight_command("DISARM")))
         self.disarm_btn.setEnabled(False)
         self.disarm_btn.setToolTip("Send DISARM: ARMED → INIT (safe disarm on pad)")
         btn_row.addWidget(self.disarm_btn)
+        self.reset_btn = QPushButton("RESET")
+        self.reset_btn.clicked.connect(lambda: self._ble_job("RESET", self.ble.flight_command("RESET")))
+        self.reset_btn.setEnabled(False)
+        self.reset_btn.setToolTip("Send RESET: INIT → READY (re-enable settings editing and recalibration; INIT only)")
+        btn_row.addWidget(self.reset_btn)
         layout.addLayout(btn_row)
 
         # State (big)
@@ -608,8 +822,8 @@ class TelemetryPanel(QFrame):
         debug_layout.addWidget(self.watchdog_label, 2, 1)
         layout.addLayout(debug_layout)
 
-        # ---- FC settings (two-way TDD link: readable/editable in READY/INIT only) ----
-        self.settings_box = QGroupBox("FC Settings (two-way until ARMED — editable in READY/INIT only)")
+        # ---- FC settings over Bluetooth ----
+        self.settings_box = QGroupBox("FC settings over Bluetooth (editable in READY)")
         settings_layout = QVBoxLayout()
         cfg_btns = QHBoxLayout()
         self.cfg_read_btn = QPushButton("Read from FC")
@@ -696,7 +910,7 @@ class TelemetryPanel(QFrame):
 
         def worker():
             try:
-                ser = serial.Serial(device, baudrate=baud, timeout=1.0)
+                ser = serial.Serial(device, baudrate=baud, timeout=0.1)
                 res = ser
             except Exception as e:
                 res = e
@@ -726,20 +940,14 @@ class TelemetryPanel(QFrame):
             self._status_text = "Disconnected"
             return
         self.ser = res
-        self._status_text = f"Connected {self._conn_desc}"
+        self._status_text = f"Connected {self._conn_desc} — waiting for telemetry"
         self.connect_btn.setEnabled(False)
         self.disconnect_btn.setEnabled(True)
-        self.start_btn.setEnabled(True)
-        self.rearm_btn.setEnabled(True)
-        self.disarm_btn.setEnabled(True)
-        self._stop.clear()
-        self.last_packet_time = time.time()
+        self._stop = threading.Event()
+        self.last_packet_time = None
         self.connection_lost = False
-        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread = threading.Thread(target=self._reader_loop, args=(res, self._stop), daemon=True)
         self._thread.start()
-        # Auto-read FC settings over the two-way link (LoRa bridge panel)
-        if "LoRa" in self.title:
-            QTimer.singleShot(800, self.read_settings)
 
     def disconnect(self):
         if self._connecting:
@@ -755,92 +963,46 @@ class TelemetryPanel(QFrame):
         self._status_text = "Disconnected"
         self.connect_btn.setEnabled(True)
         self.disconnect_btn.setEnabled(False)
-        self.start_btn.setEnabled(False)
-        self.rearm_btn.setEnabled(False)
-        self.disarm_btn.setEnabled(False)
         self.last_packet_time = None
         self.connection_lost = True
 
-    def _reader_loop(self):
-        buf = b""
-        while not self._stop.is_set():
-            # Port may have been closed by disconnect() or device unplugged
-            if self.ser is None or not self.ser.is_open:
-                break
-            try:
-                chunk = self.ser.read(64)
-            except OSError as e:
-                # errno 9 = EBADF (bad file descriptor): port closed or device unplugged
-                if self._stop.is_set():
-                    break
-                if getattr(e, "errno", None) == 9:
-                    self._status_text = "Port closed or device disconnected"
-                else:
-                    self._set_error(f"Serial: {e}")
-                break
-            except serial.SerialException as e:
-                if self._stop.is_set():
-                    break
-                # Often wraps OSError(9) when port is closed or device unplugged
-                msg = str(e).lower()
-                if "bad file descriptor" in msg or "errno 9" in msg:
-                    self._status_text = "Port closed or device disconnected"
-                else:
-                    self._set_error(f"Serial: {e}")
-                break
-            except Exception as e:
-                if self._stop.is_set():
-                    break
-                self._set_error(f"Serial read: {e}")
-                break
-            if not chunk:
-                continue
-            buf += chunk
-            # Stream is a sequence of records: 28-byte "RC" binary telemetry packets
-            # (or legacy 22-byte) and newline-terminated text lines (ACK/NACK/CFG/PONG
-            # from the FC via the bridge, bridge banners on connect).
-            while True:
-                if buf[:2] == b"RC":
-                    use_extended = len(buf) >= PACKET_SIZE
-                    pkt_size = PACKET_SIZE if use_extended else PACKET_SIZE_OLD
-                    if len(buf) < pkt_size:
+    def _reader_loop(self, port, stop):
+        buf = bytearray()
+        try:
+            while not stop.is_set():
+                chunk = port.read(port.in_waiting or 1)
+                if stop.is_set() or self.ser is not port:
+                    return
+                buf.extend(chunk)
+                while len(buf) >= 2:
+                    start = buf.find(b"RC")
+                    if start < 0:
+                        buf[:] = b"R" if buf.endswith(b"R") else b""
                         break
-                    packet = buf[:pkt_size]
-                    buf = buf[pkt_size:]
+                    del buf[:start]
+                    if len(buf) < PACKET_SIZE:
+                        break
+                    packet = bytes(buf[:PACKET_SIZE])
+                    check = 0
+                    for byte in packet:
+                        check ^= byte
+                    if check:
+                        del buf[:1]
+                        self._set_error("Telemetry checksum mismatch")
+                        continue
+                    del buf[:PACKET_SIZE]
                     self.last_raw_hex = packet.hex(" ")
-                    if packet[0:2] != b"RC":
-                        self._set_error("Bad header")
-                        continue
-                    try:
-                        if use_extended:
-                            unpacked = struct.unpack(PACKET_FMT, packet)
-                            magic, time_ms, alt_cm, vel_cmps, lat_1e7, lon_1e7, state, roll_centi, pitch_centi, yaw_centi, checksum = unpacked
-                        else:
-                            unpacked = struct.unpack(PACKET_FMT_OLD, packet)
-                            magic, time_ms, alt_cm, vel_cmps, lat_1e7, lon_1e7, state, checksum = unpacked
-                            roll_centi = pitch_centi = yaw_centi = None
-                    except struct.error as e:
-                        self._set_error(str(e))
-                        continue
-                    if magic != b"RC":
-                        continue
-                    calc_cs = 0
-                    for i in range(len(packet) - 1):
-                        calc_cs ^= packet[i]
-                    if calc_cs != checksum:
-                        self._set_error("Checksum mismatch")
-                        continue
-                    self.last_packet_time = time.time()
+                    (_, time_ms, alt_cm, vel_cmps, lat_1e7, lon_1e7, state,
+                     roll_centi, pitch_centi, yaw_centi, _) = struct.unpack(PACKET_FMT, packet)
                     self.connection_lost = False
                     self.last_error_msg = ""
                     self._status_text = "Receiving OK"
-                    self.time_ms = time_ms
                     self.alt = alt_cm / 100.0
                     self.vel = vel_cmps / 100.0
                     self.lat = lat_1e7 / 1e7 if lat_1e7 != -2147483648 else None
                     self.lon = lon_1e7 / 1e7 if lon_1e7 != -2147483648 else None
                     self.state = state
-                    if roll_centi is not None:
+                    if (roll_centi, pitch_centi, yaw_centi) != (-32768,) * 3:
                         self.roll = roll_centi / 100.0
                         self.pitch = pitch_centi / 100.0
                         self.yaw = yaw_centi / 100.0
@@ -866,219 +1028,127 @@ class TelemetryPanel(QFrame):
                             self.log_file.flush()
                         except Exception:
                             pass
-                else:
-                    nl = buf.find(b"\n")
-                    if nl == -1:
-                        # No complete line yet; keep only a trailing window for resync
-                        if len(buf) > PACKET_SIZE:
-                            buf = buf[-PACKET_SIZE:]
-                        break
-                    line = buf[:nl]
-                    buf = buf[nl + 1:]
-                    if line:
-                        self._handle_line(line)
-        self._status_text = "Disconnected (reader stopped)"
+                    # Publish freshness only after the entire sample is available.
+                    self.time_ms = time_ms
+                    self.last_packet_time = time.time()
+        except Exception as error:
+            if not stop.is_set():
+                self._telemetry_closed.put((port, str(error)))
 
-    def _handle_line(self, raw: bytes):
-        """Handle a text line from the FC/bridge: ACK/NACK, PONG, CFG responses."""
-        try:
-            line = raw.decode("ascii", errors="replace").strip()
-        except Exception:
+    def _ble_job(self, label, coroutine):
+        if self._ble_future is not None:
+            coroutine.close()
             return
-        if not line:
-            return
-        if line.startswith("ACK") or line.startswith("NACK") or line == "PONG":
-            with self._ack_lock:
-                self._ack_lines.append(line)
-                self._ack_event.set()
-        elif line == "CFG END":
-            with self._cfg_lock:
-                self._cfg_dirty = True
-            # also feed the ACK queue: read_settings waits for this terminator
-            with self._ack_lock:
-                self._ack_lines.append(line)
-                self._ack_event.set()
-        elif line.startswith("CFG "):
-            parts = line.split(" ", 2)
-            if len(parts) == 3:
-                with self._cfg_lock:
-                    self._cfg_values[parts[1]] = parts[2]
-                    self._cfg_dirty = True
-        # anything else (bridge banner, etc.) is ignored
+        self._ble_action = label
+        self._ble_message = f"{label}…"
+        self._ble_future = self.ble.submit(coroutine)
 
-    # ---------------- Commands (ACK-aware, two-way until FC is ARMED) ----------------
-    def _write_line(self, text: str):
-        self.ser.write(text.encode("ascii") + b"\n")
+    def _connect_ble(self):
+        device = self.ble_combo.currentData()
+        if device is not None:
+            self._ble_job("Connect", self.ble.open(device))
 
-    def _wait_for_ack(self, expect_prefix="ACK", timeout=2.0):
-        """Collect reply lines until one matches expect_prefix (or a NACK) arrives."""
-        deadline = time.time() + timeout
-        while True:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                return None
-            self._ack_event.wait(min(remaining, 0.2))
-            with self._ack_lock:
-                lines = list(self._ack_lines)
-                self._ack_lines.clear()
-            self._ack_event.clear()
-            for ln in lines:
-                if ln.startswith(expect_prefix) or ln.startswith("NACK"):
-                    return ln
-        return None
-
-    def send_command_blocking(self, cmd, expect_prefix="ACK", timeout=2.0, retries=3):
-        """Send a command line, wait for its reply. Returns (ok, response_line|error)."""
-        if self.ser is None or not self.ser.is_open:
-            return False, "not connected"
-        with self._ack_lock:
-            self._ack_lines.clear()
-        self._ack_event.clear()
-        for _ in range(retries):
-            try:
-                self._write_line(cmd)
-            except Exception as e:
-                return False, str(e)
-            resp = self._wait_for_ack(expect_prefix=expect_prefix, timeout=timeout)
-            if resp is not None:
-                ok = resp.startswith("ACK") or resp == "PONG" or resp.startswith(expect_prefix)
-                return ok, resp
-        return False, "no reply (timeout)"
-
-    def _run_cmd(self, cmd, label):
-        if self.ser is None or not self.ser.is_open:
-            QMessageBox.critical(self, "Not Connected", f"Cannot send {label}: {self.title} not connected.")
-            return
-        if self._cmd_busy:
-            self._status_text = "Busy — previous command still running"
-            return
-        self._cmd_busy = True
-        self._status_text = f"{label} sent — waiting for ACK..."
-
-        def worker():
-            ok, resp = self.send_command_blocking(cmd)
-            self._status_text = f"{label} acknowledged" if ok else f"{label} failed: {resp}"
-            self._cmd_busy = False
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def send_start_command(self):
-        self._run_cmd("START", "START")
-
-    def send_rearm_command(self):
-        self._run_cmd("ARM", "ARM")
-
-    def send_disarm_command(self):
-        self._run_cmd("DISARM", "DISARM")
-
-    # ---------------- FC settings ----------------
     def read_settings(self):
-        if self.ser is None or not self.ser.is_open or self._cmd_busy:
-            return
-        self._cmd_busy = True
-        self._status_text = "Reading settings from FC..."
-
-        def worker():
-            with self._cfg_lock:
-                self._cfg_values.clear()
-            ok, resp = self.send_command_blocking("CFG?", expect_prefix="CFG END", timeout=2.0, retries=2)
-            with self._cfg_lock:
-                n = len(self._cfg_values)
-                self._cfg_dirty = True
-            self._status_text = f"Settings read ({n} keys)" if ok else f"Settings read failed: {resp}"
-            self._cmd_busy = False
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._ble_job("Read settings", self.ble.read_settings())
 
     def apply_settings(self):
-        if self.ser is None or not self.ser.is_open or self._cmd_busy:
-            return
         changes = []
-        for key, typ, _label in SETTINGS_KEYS:
-            edit = self._cfg_fields.get(key)
-            if edit is None:
-                continue
-            val = edit.text().strip()
-            with self._cfg_lock:
-                old = self._cfg_values.get(key)
-            if old is None or val != old:
-                changes.append((key, typ, val))
-        if not changes:
-            self._status_text = "No setting changes to apply"
-            return
-        # local sanity check before hitting the FC
-        for key, typ, val in changes:
-            try:
-                if typ == "u32":
-                    int(val)
-                elif typ == "f32":
-                    float(val)
-                elif typ == "bool":
-                    if val.lower() not in ("0", "1", "true", "false", "on", "off"):
-                        raise ValueError
-            except ValueError:
-                QMessageBox.critical(self, "Invalid value", f"{key}: '{val}' is not a valid {typ} value.")
-                return
-        self._cmd_busy = True
-        self._status_text = f"Applying {len(changes)} setting(s)..."
-
-        def worker():
-            fails = []
-            for key, typ, val in changes:
+        try:
+            for key, typ, _ in SETTINGS_KEYS:
+                val = self._cfg_fields[key].text().strip()
+                if val == self._cfg_values.get(key):
+                    continue
                 if typ == "bool":
+                    if val.lower() not in ("0", "1", "true", "false", "on", "off"):
+                        raise ValueError(key)
                     val = "1" if val.lower() in ("1", "true", "on") else "0"
-                ok, resp = self.send_command_blocking(f"SET {key} {val}")
-                if not ok:
-                    fails.append(f"{key}: {resp}")
-            self._status_text = ("Apply failed — " + "; ".join(fails[:3])) if fails else f"Applied {len(changes)} setting(s)"
-            self._cmd_busy = False
-            self.read_settings()  # refresh fields from FC ground truth
-
-        threading.Thread(target=worker, daemon=True).start()
+                elif typ == "u32":
+                    if not val.isascii() or not val.isdecimal() or int(val) > 0xffffffff:
+                        raise ValueError(key)
+                elif not math.isfinite(float(val)):
+                    raise ValueError(key)
+                if not val.isascii() or len(val) > 40:
+                    raise ValueError(key)
+                changes.append((key, val))
+        except ValueError:
+            QMessageBox.critical(self, "Invalid setting", f"Check the value for {key}.")
+            return
+        if changes:
+            self._ble_job("Apply settings", self.ble.apply(changes))
+        else:
+            self._ble_message = "No changes to apply"
 
     def save_settings(self):
-        if self.ser is None or not self.ser.is_open or self._cmd_busy:
-            return
-        self._cmd_busy = True
-        self._status_text = "Saving settings to FC flash..."
+        self._ble_job("Save settings", self.ble.request("SAVECFG"))
 
-        def worker():
-            ok, resp = self.send_command_blocking("SAVECFG")
-            self._status_text = "Settings saved to flash" if ok else f"Save failed: {resp}"
-            self._cmd_busy = False
-
-        threading.Thread(target=worker, daemon=True).start()
+    def _update_ble(self):
+        connected = self.ble.connected
+        if self._ble_was_connected and not connected:
+            self._cfg_values.clear()
+            for edit in self._cfg_fields.values():
+                edit.clear()
+            self._ble_message = "Bluetooth disconnected"
+        self._ble_was_connected = connected
+        future = self._ble_future
+        if future is not None and future.done():
+            self._ble_future = None
+            action = self._ble_action
+            try:
+                result = future.result()
+                if action == "Scan":
+                    self.ble_combo.clear()
+                    for dev in result:
+                        self.ble_combo.addItem(f"{dev.name or 'Unnamed'} ({dev.address})", dev)
+                    self._ble_message = f"Found {len(result)} BLE devices"
+                elif action == "Connect":
+                    self._ble_message = "FC answered over Bluetooth"
+                    if self.ble.fc_state == 0:
+                        self.read_settings()
+                elif action in ("Read settings", "Apply settings") and connected:
+                    self._cfg_values = result
+                    for key, value in result.items():
+                        self._cfg_fields[key].setText(value)
+                    self._ble_message = f"{action} confirmed ({len(result)} settings)"
+                elif action == "Disconnect":
+                    self._ble_message = "Bluetooth disconnected"
+                else:
+                    self._ble_message = str(result)
+            except Exception as error:
+                self._ble_message = f"{action} failed: {error}"
+                if action in ("Apply settings", "Read settings"):
+                    self._cfg_values.clear()
+        idle = self._ble_future is None
+        state = self.ble.fc_state
+        state_name = STATE_NAMES[state] if connected and state is not None else ""
+        self.ble_status.setText(f"BLE · {state_name} · {self._ble_message}" if state_name else self._ble_message)
+        self.scan_btn.setEnabled(idle and not connected)
+        self.ble_combo.setEnabled(idle and not connected)
+        self.ble_connect_btn.setEnabled(idle and not connected and self.ble_combo.count() > 0)
+        self.ble_disconnect_btn.setEnabled(idle and connected)
+        self.start_btn.setEnabled(idle and connected and state == 0)
+        self.rearm_btn.setEnabled(idle and connected and state == 2)
+        self.reset_btn.setEnabled(idle and connected and state == 2)
+        # Allow a pad DISARM attempt even if the latest state notification was lost.
+        self.disarm_btn.setEnabled(idle and connected)
+        self.settings_box.setEnabled(idle and connected)
+        editable = state == 0 and bool(self._cfg_values)
+        for edit in self._cfg_fields.values():
+            edit.setReadOnly(not editable)
+        self.cfg_apply_btn.setEnabled(editable)
+        self.cfg_save_btn.setEnabled(editable and all(
+            self._cfg_fields[key].text().strip() == val for key, val in self._cfg_values.items()))
 
     def update_ui(self):
-        # Apply results of async port refresh / connect (workers never touch widgets)
         self._apply_pending_ports()
         self._apply_pending_connection()
-        status_display = self._status_text
-        # FC (LoRa bridge) sends telemetry only after START; hint when connected but no data
-        if "LoRa" in self.title and self.ser is not None and self.ser.is_open and self.last_packet_time is None:
-            if "Connected" in self._status_text and "Error" not in self._status_text:
-                status_display = "Connected — no data. Send START, then wait for calibration."
-        self.status_label.setText(status_display)
-        if "Error" in self._status_text or "failed" in self._status_text:
-            self.status_label.setStyleSheet("color: #a00;")
-        elif "Connected" in status_display or "Receiving" in self._status_text or "acknowledged" in self._status_text:
-            self.status_label.setStyleSheet("color: #060;")
-        else:
-            self.status_label.setStyleSheet("color: #666;")
-
-        # Settings: refresh fields when the reader thread reports new CFG data;
-        # editable only in READY/INIT (FC rejects SET anywhere else anyway)
-        with self._cfg_lock:
-            dirty = self._cfg_dirty
-            self._cfg_dirty = False
-            values = dict(self._cfg_values)
-        if dirty:
-            for key, edit in self._cfg_fields.items():
-                if key in values:
-                    edit.setText(values[key])
-        settings_ok = (self.ser is not None and self.ser.is_open
-                       and self.state is not None and self.state in SETTINGS_STATES)
-        self.settings_box.setEnabled(settings_ok)
+        self._update_ble()
+        while not self._telemetry_closed.empty():
+            port, error = self._telemetry_closed.get_nowait()
+            if self.ser is port:
+                self.disconnect()
+                self._set_error(f"LoRa USB: {error}")
+        self.status_label.setText(self._status_text)
+        self.status_label.setStyleSheet("color: #a00;" if "Error" in self._status_text else "color: #444;")
         self.alt_value.setText(self._fmt_num(self.alt, "m"))
         self.vel_value.setText(self._fmt_num(self.vel, "m/s"))
         self.lat_value.setText(self._fmt_float(self.lat))
@@ -1179,7 +1249,10 @@ class GroundStationWindow(QMainWindow):
 
         content = QHBoxLayout()
         self.panel = TelemetryPanel("FC (LoRa → Serial)", DEFAULT_BAUD)
-        content.addWidget(self.panel, 1)
+        panel_scroll = QScrollArea()
+        panel_scroll.setWidgetResizable(True)
+        panel_scroll.setWidget(self.panel)
+        content.addWidget(panel_scroll, 1)
 
         right_col = QVBoxLayout()
         right_col.addWidget(QLabel("ALTITUDE / VELOCITY — LIVE"))
@@ -1276,6 +1349,7 @@ class GroundStationWindow(QMainWindow):
             self._logging_active = False
             self._log_btn.setText("Start logging")
         self.panel.disconnect()
+        self.panel.ble.close()
 
     def closeEvent(self, event):
         self.fetcher.stop()
